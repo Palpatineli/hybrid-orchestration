@@ -1,6 +1,27 @@
 # Hybrid orchestration for Codex on WSL2
 
-Use a local Qwen worker for a bounded read-only audit and a Sol parent for decisions, implementation and verification. You launch each role explicitly. The parent can use the same accepted plan across sessions. All commands below run in WSL Bash.
+Sol-low plans, implements and verifies. In autonomous mode Sol launches bounded Qwen4 audits through Strata and requests native Astra reviews when warranted. The parent follows instructions in shared/AGENTS.md installed in the Codex home. The global file holds authorization and safeguards. Sol reads the detailed dispatch procedure once per autonomous session via `hybrid policy`. This command prints local text without loading Strata or acquiring the GPU lock. Workers skip it. No background scheduler runs. Commands below use WSL Bash.
+
+## Upgrade an existing session
+
+Pause project work and finish any pending merge review. From this toolkit checkout, set PROJECT to the Git root containing the private .agents directory. Use the same HOME and CODEX_HOME as your session.
+
+```bash
+PROJECT=/absolute/path/to/project
+python3 -B setup.py migrate "$PROJECT"
+# Review the local diff, then apply it
+python3 -B setup.py migrate "$PROJECT" --apply
+command -v hybrid
+printf '%s/AGENTS.md\n' "${CODEX_HOME:-$HOME/.codex}"
+```
+
+The preview writes nothing. Keep the diff private. Migration replaces only recognized toolkit versions of the installed helper and global policy block, preserving unrelated instructions. It enables autonomous mode for this project and fills missing Astra settings. Existing tasks, custom keys, packets, state, Git history and profiles stay intact. The global policy affects other projects already in autonomous mode. Repeat migration per project. Do not run init to upgrade routing. For custom installations or symlinks, compare shared/hybrid with the installed executable and replace the old optional hybrid section with shared/AGENTS.md manually at its source. Then rerun the preview or manually set the three routing fields shown in template/PLAN.json. Check that hybrid resolves to the updated executable in ~/.local/bin.
+
+Paste this into the running Sol session, replacing the path with the printed path above. This gives the current turn explicit instructions even if startup instructions are cached.
+
+> Read /absolute/path/to/AGENTS.md and `hybrid policy` now. I explicitly request proactive delegation to local Qwen4 and native gpt-6.3-astra under this updated policy. Resume the accepted plan from the current state, preserving progress. Report conflicts or unavailable tools.
+
+If you configured another Astra model, substitute that exact ID. If the current session cannot delegate or still loads conflicting instructions, save the handoff and start a fresh parent from the project root using step 5. Check project overrides and available native models. No prompt can bypass runtime permissions. To pause dispatch, set mode to "manual, serial" and tell the current parent to stop launching workers.
 
 ## 1. Start here on the already configured computer
 
@@ -33,7 +54,7 @@ Run the cleanup command printed by the initializer **before starting any project
 
 > Edit only the handoff in .agents. Compare MERGE-REVIEW.md if present. Deduplicate and compress the agent files. Preserve project-specific constraints, decision history, active work, task IDs, progress and evidence references. Reconcile template tasks with existing plans. Validate JSON, dependencies and packet paths. Flag ambiguous conflicts, show the changes and stop.
 
-Review the diff and untracked files, including the active task and next action. Remove the generated .agents/MERGE-REVIEW.md after accepting the cleanup and before committing. Resume an existing plan at its actual active task. Steps 3 and 4 below illustrate a fresh project.
+Preserve the existing dispatch mode during cleanup. Review the diff and untracked files, including the active task and next action. Remove the generated .agents/MERGE-REVIEW.md after accepting the cleanup and before committing. Resume an existing plan at its actual active task. Steps 3 and 4 below illustrate a fresh project.
 
 The initializer performs a mechanical merge. Differing Markdown and JSON templates are collected in MERGE-REVIEW.md so both versions are available without inserting competing instructions into live task files. No AI runs automatically.
 
@@ -45,33 +66,37 @@ The initializer performs a mechanical merge. Differing Markdown and JSON templat
 
 Fill in .agents/PROJECT.md with the goal and constraints you know, or ask the parent to fill it during T002. Keep private data, raw logs and secrets out of handoff files.
 
-## 3. Run the first local audit
+## 3. Start the parent
 
-Stop other GPU workloads before loading Qwen. Use the project root.
-
-```bash
-mkdir -p .agents/results .agents/evidence
-report=".agents/results/T001-$(date +%Y%m%d-%H%M%S).md"
-hybrid task T001 --metrics > "$report" && cat "$report"
-```
-
-Check that the command succeeded, the CLI selected the local Strata provider and the report cites real files. The helper writes a load status line before the final answer. Treat a partial report from a failed command as incomplete. Stop on a routing mismatch. No automatic fallback is configured by this toolkit.
-
-## 4. Start the parent and give it the goal
+On an idle machine with the local runtime ready, start from the project root.
 
 ```bash
 codex --profile parent
 ```
 
-Check /status for gpt-6.2-sol with low reasoning effort. Paste the following, replacing the bracketed goal.
+Check /status for gpt-6.2-sol with low effort. Give the parent the goal.
 
-> My goal is [describe the work]. Read .agents/STATE.json, .agents/PLAN.json and the latest successful T001 report in .agents/results. Check its claims against source. Complete .agents/tasks/T002.md and prepare the first implementation task. Follow the project rules and keep orchestration artifacts private.
+> My goal is [describe the work]. Follow the autonomous hybrid policy. Read the plan, state and assigned packet. Dispatch ready workers, verify their evidence, and continue within the accepted scope. Keep orchestration artifacts private.
 
-Review the plan. Tell the parent to implement the agreed task when ready. For subsequent local audits, copy .agents/tasks/TEMPLATE.md to a new task ID, add the assignment and dependencies to PLAN.json, and repeat step 3 with that ID and a fresh output filename. The parent records decisions, evidence, blockers and the next task. Workers never delegate. Use separate worktrees for parallel writers and initialize a private handoff in each as needed.
+A fresh plan starts with Sol launching T001 through hybrid task T001 --metrics. Sol checks citations, records completion and performs T002. An existing project resumes its actual next step. A small direct task may need no worker.
+
+## 4. How routing works
+
+Sol creates task packets and plan entries for separable work. Local workers use the installed Qwen4 profile through the shell. For complex design, unresolved diagnoses or independent expert review Sol uses native Codex subagents with a sanitized assignment and no inherited history. Sol retains edits and verification. Independent cloud and local reads may overlap. Only one cooperating local inference runs at a time.
+
+An example Astra assignment, added only when needed, follows.
+
+```json
+{"id":"T004","route":"astra","reasoning_effort":"high","depends_on":["T002"],"allowed_writes":[],"packet":".agents/tasks/T004.md"}
+```
+
+The parent checks model availability, runs `hybrid reserve-astra T004` and uses the returned model and effort in the native spawn tool. The reservation does not launch the agent. After checking the response the parent runs e.g. `hybrid finish-astra 1 verified` with the returned slot. Other outcomes are rejected and failed. If interrupted, reconcile any outstanding reserved slot before retrying. The helper never calls a cloud API.
+
+PLAN.json defaults to astra_model `gpt-6.3-astra` and astra_max_launches 2. Use medium for design review, high for complex diagnosis or xhigh for exceptional tasks. Set the limit to 0 to disable Astra. All reservations including failed attempts count across sessions for that handoff. Only increase the total with operator approval. Keep .agents/ASTRA.json with the private handoff across machines. It records model, task, effort, slot, status and elapsed wall time through review. The count limits cooperating parent launches, not dollars, tokens or independent sessions with separate handoffs. Native read-only behavior is instructed by the parent. The local worker uses the Codex read-only sandbox.
 
 ### Assign local reasoning effort
 
-The parent chooses the lowest effort likely to meet the evidence requirements when planning each task. The operator launches one assignment at a time. The helper never chooses a provider, retries or changes the plan on the worker's behalf.
+The parent chooses the lowest effort likely to meet the evidence requirements when planning each task. In autonomous mode Sol launches ready assignments. In manual mode the operator launches them. The helper never chooses a provider, retries or changes the plan on the worker's behalf.
 
 | PLAN.json reasoning_effort | Good starting point |
 |---|---|
@@ -88,11 +113,11 @@ hybrid local --effort low 'List documented build prerequisites.'
 hybrid task T003 --metrics
 ```
 
-Run from the initialized project root. A planned task needs a unique ID (letters, digits, underscores and hyphens, starting with a letter or digit, up to 64 characters), route `local`, explicit `allowed_writes: []` and a regular Markdown packet such as `.agents/tasks/T003.md`. Use simple filenames directly under tasks. Record prerequisite IDs as strings in STATE.json completed after parent verification. The operator chooses the ID explicitly. The helper checks dependencies but does not change active_task. A missing effort inherits the previous configuration. An invalid value stops before loading. For ad hoc prompts beginning with a dash, use `hybrid local -- '...'`.
+Run from the initialized project root. A planned task needs a unique ID (letters, digits, underscores and hyphens, starting with a letter or digit, up to 64 characters), route `local`, explicit `allowed_writes: []` and a regular Markdown packet such as `.agents/tasks/T003.md`. Use simple filenames directly under tasks. Record prerequisite IDs as strings in STATE.json completed after parent verification. The helper checks dependencies but does not change active_task. A missing effort inherits the previous configuration. An invalid value stops before loading. For ad hoc prompts beginning with a dash, use `hybrid local -- '...'`.
 
-Review the cited evidence. Fix missing inputs, oversized scope or tool failures first. If reasoning was insufficient, record why, raise the plan effort one step and launch manually with `hybrid task T003 --metrics --retry-count 1`. Stop after two materially different failed attempts and return evidence to the parent. No automatic escalation occurs.
+Review the cited evidence. Fix missing inputs, oversized scope or tool failures first. If reasoning was insufficient, record why, raise the plan effort one step and retry once with `hybrid task T003 --metrics --retry-count 1`. Stop after two materially different failed attempts and return evidence to the parent. Sol decides whether a separate expert review is warranted.
 
-With `--metrics`, the launcher consumes Codex JSON events, prints the final answer after the load line and sends the record path to stderr. Each .agents/evidence/run-*.json contains the task ID, requested effort (null means inherited), elapsed seconds excluding model load, exit code, operator-supplied retry count, observed command and MCP calls, and available token counts. No prompts, answers or reasoning traces are stored in metrics. Interrupted runs may lack a record. After checking the answer, set verified from null to true or false in that record. Keep evidence ignored and review existing tracking rules.
+With `--metrics`, the launcher consumes Codex JSON events, prints the final answer after the load line and sends the record path to stderr. Each .agents/evidence/run-*.json contains the task ID, requested effort (null means inherited), elapsed seconds excluding model load, exit code, supplied retry count, observed command and MCP calls, and available token counts. No prompts, answers or reasoning traces are stored in metrics. Interrupted runs may lack a record. After checking the answer, set verified from null to true or false in that record. Keep evidence ignored and review existing tracking rules.
 
 ## 5. Save and resume
 
@@ -101,6 +126,7 @@ Review and commit private handoff changes independently. The private repository 
 ```bash
 git -C .agents status --short
 git -C .agents add .gitignore PROJECT.md STATE.json PLAN.json DECISIONS.md tasks
+if test -f .agents/ASTRA.json; then git -C .agents add ASTRA.json; fi
 git -C .agents diff --cached
 git -C .agents commit -m "Record project handoff"
 ```
@@ -155,7 +181,7 @@ The installer copies shared/hybrid to ~/.local/bin and the profiles and conditio
 
 ## Benchmarking and upgrades
 
-For existing installations compare shared/hybrid with ~/.local/bin/hybrid, back up and update the installed executable, then merge the local reasoning section from shared/AGENTS.md into the Codex home policy. Rerun setup.py install to check conflicts. No profile changes are needed. Existing task lists are preserved. Add effort fields during planning and review old packet names and completed IDs before using hybrid task. The original hybrid local command remains available.
+Use the upgrade instructions above for existing sessions. The original hybrid local command remains available.
 
 From the toolkit checkout run `python3 -B probe_effort.py` with Codex installed. It uses a temporary home, the repository profiles and a loopback mock to check that Codex forwards all four effort values and returns a final answer. It skips Strata and the GPU gate. Repeat after CLI upgrades because the configuration override flag is deprecated.
 

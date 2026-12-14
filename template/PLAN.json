@@ -1,5 +1,7 @@
 {
-  "mode": "manual, serial",
+  "mode": "autonomous",
+  "astra_model": "gpt-6.3-astra",
+  "astra_max_launches": 2,
   "tasks": [
     {"id": "T001", "route": "local", "reasoning_effort": "low", "depends_on": [], "allowed_writes": [], "packet": ".agents/tasks/T001.md"},
     {"id": "T002", "route": "parent", "depends_on": ["T001"], "allowed_writes": [".agents/"], "packet": ".agents/tasks/T002.md"}

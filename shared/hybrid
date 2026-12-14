@@ -9,6 +9,7 @@ import re
 import subprocess
 import uuid
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -57,26 +58,30 @@ def read_object(name):
     return data
 
 
-def assignment(task_id):
+def assignment(task_id, route="local"):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", task_id):
         sys.exit("Invalid task ID.")
     state = read_object("STATE.json")
-    tasks = read_object("PLAN.json").get("tasks")
+    plan = read_object("PLAN.json")
+    tasks = plan.get("tasks")
     if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
         sys.exit("Invalid task list.")
     matches = [t for t in tasks if t.get("id") == task_id]
     if len(matches) != 1:
         sys.exit("Expected exactly one matching task.")
     task = matches[0]
-    if task.get("route") != "local" or task.get("allowed_writes") != []:
-        sys.exit("Expected a local task with empty allowed_writes.")
+    if task.get("route") != route or task.get("allowed_writes") != []:
+        sys.exit(f"Expected route {route} with empty allowed_writes.")
     deps = task.get("depends_on", [])
     done = state.get("completed", [])
     if (not isinstance(done, list) or not isinstance(deps, list)
             or any(not isinstance(d, str) or d == task_id or d not in done for d in deps)):
         sys.exit("Invalid or incomplete dependencies.")
     effort = task.get("reasoning_effort")
-    if "reasoning_effort" in task and effort not in EFFORTS:
+    if plan.get("mode") == "autonomous" and task_id in done:
+        sys.exit("Task already completed.")
+    levels = EFFORTS if route == "local" else ("medium", "high", "xhigh")
+    if ("reasoning_effort" in task or route == "astra") and effort not in levels:
         sys.exit("Invalid reasoning_effort.")
     packet = task.get("packet")
     if not isinstance(packet, str) or not re.fullmatch(r"\.agents/tasks/[A-Za-z0-9_][A-Za-z0-9_.-]*\.md", packet):
@@ -84,7 +89,58 @@ def assignment(task_id):
     path = Path(packet)
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         sys.exit("Missing or symlinked task packet.")
+    if route == "astra":
+        if plan.get("mode") != "autonomous":
+            sys.exit("Astra reservations require autonomous mode.")
+        name = plan.get("astra_model")
+        if not isinstance(name, str) or not re.fullmatch(r"gpt-[0-9]+(?:[.][0-9]+)?-astra", name):
+            sys.exit("Expected an explicit Astra model ID.")
+        return dict(task=task_id, packet=packet, model=name, reasoning_effort=effort), plan.get("astra_max_launches")
     return f"Read {packet} and perform only that read-only assignment. Do not delegate.", effort
+
+
+def astra(action, args):
+    """Account for native launches. Only the parent can call spawn_agent."""
+    if HANDOFF.is_symlink() or not HANDOFF.is_dir():
+        sys.exit("Expected a real .agents directory.")
+    # Lock the directory so atomically replacing the ledger preserves exclusion.
+    fd = os.open(HANDOFF, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = HANDOFF / "ASTRA.json"
+        if path.is_symlink():
+            sys.exit("Invalid ledger path.")
+        ledger = read_object(path.name) if path.exists() else {"launches": []}
+        rows = ledger.get("launches")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            sys.exit("Invalid Astra ledger.")
+        if action == "reserve-astra":
+            row, limit = assignment(args[0], "astra")
+            if type(limit) is not int or limit < 0 or len(rows) >= limit:
+                sys.exit("Astra launch limit invalid or exhausted.")
+            if any(r.get("task") == args[0] and r.get("status") == "reserved" for r in rows):
+                sys.exit("Task already reserved.")
+            row.update(slot=len(rows) + 1, status="reserved", started=time.time())
+            rows.append(row)
+        else:
+            slot = int(args[0])
+            if not 1 <= slot <= len(rows) or args[1] not in ("verified", "rejected", "failed"):
+                sys.exit("Expected an existing slot and verified, rejected or failed.")
+            row = rows[slot - 1]
+            if row.get("status") != "reserved":
+                sys.exit("Slot already closed.")
+            row.update(status=args[1], elapsed_seconds=round(time.time() - row["started"], 3))
+        with tempfile.NamedTemporaryFile(dir=HANDOFF, mode="w", delete=False) as out:
+            pending = Path(out.name)
+            json.dump(ledger, out, indent=2)
+            out.write("\n")
+        try:
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+        print(json.dumps(row))
+    finally:
+        os.close(fd)
 
 
 def parse_local(action, args):
@@ -180,18 +236,32 @@ def probe(level):
                           tool_calls=0, verified=answer.strip() == "379")))
 
 
+PARENT_POLICY = """Sol owns edits, decisions, integration, verification and state. Resume accepted scope. Skip completed IDs and check dependencies against STATE.json completed. Handle small tasks directly and prefer deterministic checks. For separable investigations create .agents/tasks/ID.md from TEMPLATE.md and a unique PLAN.json entry with id, route, reasoning_effort, depends_on, allowed_writes: [] and packet. Explain the route briefly and launch ready workers yourself. Overlap independent reads when possible. Continue independent work without changing worker inputs. Separate concurrent writers by worktree.
+
+local (Qwen4 via Strata) first for bounded audits. Use none for extraction, low for orientation, medium for tracing, high for diagnosis. From project root run hybrid task ID --metrics. Save successful output to a fresh private .agents/results file. Reject incomplete answers, check citations and set verified in metrics. Fix input, scope or tool issues first. For insufficient reasoning document why and raise effort one level. Retry at most once with --retry-count 1.
+
+astra for cloud-eligible expert reviews, architecture or unresolved defects. Use medium for review, high for diagnosis, xhigh for exceptional complexity. Check model availability. Run hybrid reserve-astra ID per launch. Only on success call spawn_agent with returned model and reasoning_effort, fork_turns="none" and a sanitized self-contained packet assignment including path, read-only scope and no delegation. Verify evidence then run hybrid finish-astra SLOT verified|rejected|failed with one outcome. Never increase limits or reset the ledger without user approval.
+
+Report blockers. Record sanitized evidence, route, attempts and outcome. Follow project checks. Mark only verified tasks completed, update active_task and next, dispatch ready work. End with next task, blockers and evidence."""
+
+
 def main():
     action, *args = sys.argv[1:] or ["help"]
+    if action == "policy" and not args:
+        print(PARENT_POLICY)
+        return
     if action == "status" and not args:
         print(status())
         return
+    if (action == "reserve-astra" and len(args) == 1) or (action == "finish-astra" and len(args) == 2):
+        return astra(action, args)
     opts = None
     if action in ("local", "task"):
         opts = parse_local(action, args)
     elif action == "probe" and len(args) == 1 and args[0] in EFFORTS:
         pass
     elif not ((action in ("load", "unload") and not args) or (action == "gpu" and args)):
-        sys.exit("Usage: hybrid status|load|unload | hybrid gpu COMMAND ... | hybrid local [--effort LEVEL] PROMPT | hybrid task ID | hybrid probe LEVEL")
+        sys.exit("Usage: hybrid policy|status|load|unload | hybrid gpu COMMAND ... | hybrid local [--effort LEVEL] PROMPT | hybrid task ID | hybrid probe LEVEL | hybrid reserve-astra ID | hybrid finish-astra SLOT STATUS")
     folder = Path.home() / ".cache" / "hybrid-codex"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (folder / "slot.lock").open("a") as lock:

@@ -39,6 +39,71 @@ class SetupTest(unittest.TestCase):
         self.setup_tool("install", success=False)
         self.assertEqual(profile.read_text(), 'model = "custom"')
 
+    def test_policy_is_offline_and_parent_only(self):
+        self.setup_tool("install")
+        policy = (self.home / "config/AGENTS.md").read_text()
+        self.assertIn("spawn_agent", policy)
+        self.assertIn("hybrid policy", policy)
+        self.assertNotIn("reserve-astra", policy)
+        details = self.command(self.home / ".local/bin/hybrid", "policy")
+        self.assertIn("hybrid reserve-astra ID", details)
+        self.assertIn("hybrid task ID --metrics", details)
+        self.assertFalse((self.home / ".cache/hybrid-codex").exists())
+
+    def test_autonomous_migration(self):
+        self.setup_tool("install")
+        self.setup_tool("init", self.project)
+        plan = self.agents / "PLAN.json"
+        state = self.agents / "STATE.json"
+        before = state.read_bytes()
+        tasks = [{"id": "custom", "route": "parent", "notes": ["keep"]}]
+        old = dict(mode="manual, serial", tasks=tasks, custom=7, astra_max_launches=0)
+        plan.write_text(json.dumps(old))
+        self.assertIn("Preview only", self.setup_tool("migrate", self.project))
+        self.assertEqual(json.loads(plan.read_text()), old)
+        self.setup_tool("migrate", self.project, "--apply")
+        self.assertEqual(json.loads(plan.read_text()), old | dict(mode="autonomous", astra_model="gpt-6.3-astra"))
+        self.assertEqual(state.read_bytes(), before)
+        self.assertNotIn("+++", self.setup_tool("migrate", self.project, "--apply"))
+        plan.write_text(json.dumps(old))
+        policy = self.home / "config/AGENTS.md"
+        policy.write_text("## Optional hybrid sessions\nCustom policy")
+        self.setup_tool("migrate", self.project, "--apply", success=False)
+        self.assertEqual(json.loads(plan.read_text()), old)
+        self.assertIn("Custom policy", policy.read_text())
+
+    def test_existing_plan_does_not_opt_in(self):
+        self.agents.mkdir()
+        plan = self.agents / "PLAN.json"
+        plan.write_text('{"tasks":[]}')
+        self.setup_tool("init", self.project)
+        self.assertEqual(json.loads(plan.read_text()), {"tasks": [], "mode": "manual, serial"})
+
+    def test_astra_reservations(self):
+        self.setup_tool("init", self.project)
+        plan = self.agents / "PLAN.json"
+        data = json.loads(plan.read_text())
+        self.assertEqual(data["mode"], "autonomous")
+        task = data["tasks"][0]
+        self.launcher("reserve-astra", "T001", success=False)
+        task.update(route="astra", reasoning_effort="high")
+        for overrides in [dict(mode="manual, serial"), dict(astra_max_launches=0),
+                          dict(astra_model="gpt-6.2-sol")]:
+            plan.write_text(json.dumps(data | overrides))
+            self.launcher("reserve-astra", "T001", success=False)
+        plan.write_text(json.dumps(data))
+        first = json.loads(self.launcher("reserve-astra", "T001").stdout)
+        self.assertEqual((first["model"], first["reasoning_effort"], first["slot"]),
+                         ("gpt-6.3-astra", "high", 1))
+        self.launcher("reserve-astra", "T001", success=False)
+        self.launcher("finish-astra", "1", "failed")
+        self.launcher("finish-astra", "1", "verified", success=False)
+        self.launcher("reserve-astra", "T001")
+        self.launcher("finish-astra", "2", "verified")
+        self.launcher("reserve-astra", "T001", success=False)
+        rows = json.loads((self.agents / "ASTRA.json").read_text())["launches"]
+        self.assertEqual([r["status"] for r in rows], ["failed", "verified"])
+
     def test_private_repo_and_merge(self):
         self.setup_tool("init", self.project)
         git = ("git", "-C", self.agents)

@@ -6,5 +6,5 @@
   "pending": ["Review the first audit and define the next task"],
   "blockers": [],
   "evidence": [],
-  "next": "Run the read-only orientation audit, then start the parent."
+  "next": "Sol dispatches T001 to Qwen4, verifies the audit and continues to T002."
 }
