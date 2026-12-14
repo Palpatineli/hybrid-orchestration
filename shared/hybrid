@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Serialize cooperative Strata and GPU use by the current WSL user."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+
+url = "http://127.0.0.1:8080/v1/"
+model = "qwen4-35b-a3b-ud-q4_k_xl"
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def api(action):
+    body = None if action == "models" else json.dumps({"model": model}).encode()
+    request = urllib.request.Request(url + action, body, {"Content-Type": "application/json"})
+    with client.open(request, timeout=90) as response:
+        return json.load(response)
+
+
+def status():
+    entries = api("models")["data"]
+    if len(entries) != 1 or entries[0]["id"] != model:
+        sys.exit("Unexpected Strata model. Check the local endpoint.")
+    return entries[0]["status"]["value"]
+
+
+def ensure(target):
+    if status() != target:
+        api("load" if target == "loaded" else "unload?wait=0")
+        for _ in range(30):
+            if status() == target:
+                break
+            time.sleep(1)
+        else:
+            sys.exit("Strata state unconfirmed. Stopping.")
+    print("Strata", target, flush=True)
+
+
+def main():
+    action, *args = sys.argv[1:] or ["help"]
+    if action == "status":
+        print(status())
+        return
+    if action not in ("local", "load", "unload", "gpu") or (action in ("gpu", "local")) != bool(args):
+        sys.exit("Usage: hybrid status|load|unload | hybrid gpu COMMAND ... | hybrid local PROMPT")
+    folder = Path.home() / ".cache" / "hybrid-codex"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (folder / "slot.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another hybrid command holds the GPU slot.")
+        ensure("loaded" if action in ("local", "load") else "unloaded")
+        if action == "local":
+            if len(args) != 1:
+                sys.exit("Pass one quoted prompt.")
+            args = ["codex", "exec", "--profile", "local", "--sandbox", "read-only", "--ephemeral", "--", args[0]]
+        if args:
+            sys.exit(subprocess.run(args, pass_fds=(lock.fileno(),)).returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError) as error:
+        sys.exit(f"Hybrid command stopped: {error}")

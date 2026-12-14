@@ -1,0 +1,115 @@
+# Hybrid orchestration for Codex on WSL2
+
+Use a local Qwen worker for a bounded read-only audit and a Sol parent for decisions, implementation and verification. You launch each role explicitly. The parent can use the same accepted plan across sessions. All commands below run in WSL Bash.
+
+## 1. Start here on the already configured computer
+
+Start Strata in Windows with the saved 32K Qwen preset. Open WSL and run the following from this toolkit checkout. Keep this shell open so the toolkit path stays available.
+
+```bash
+TOOLKIT="$(pwd -P)"
+command -v hybrid
+hybrid status
+codex --version
+```
+
+A status of loaded or unloaded means the local endpoint recognized the configured model. If a command is missing or you're on another computer, complete the machine setup below first.
+
+## 2. Initialize another project once
+
+Change the path below to the target Git checkout. Start from its root. For a new project without Git, run `git init` there first.
+
+```bash
+cd /path/to/your/project
+git status --short
+python3 "$TOOLKIT/setup.py" init "$PWD"
+git status --short
+git -C .agents status --short
+```
+
+The initializer records HEAD, adds a local exclusion to Git's info/exclude and creates an independent Git repository at .agents. It stops if .agents already exists or is tracked. Inspect an existing handoff and skip initialization when resuming. Project files and any existing project AGENTS.md stay in place. The Git exclusion applies only to Git. Check packaging and sync rules separately if they include hidden folders.
+
+Fill in .agents/PROJECT.md with the goal and constraints you know, or ask the parent to fill it during T002. Keep private data, raw logs and secrets out of handoff files.
+
+## 3. Run the first local audit
+
+Stop other GPU workloads before loading Qwen. Use the project root.
+
+```bash
+mkdir -p .agents/results .agents/evidence
+report=".agents/results/T001-$(date +%Y%m%d-%H%M%S).md"
+hybrid local 'Read .agents/tasks/T001.md and perform only the read-only orientation audit. Do not delegate.' > "$report" && cat "$report"
+```
+
+Check that the command succeeded, the CLI selected the local Strata provider and the report cites real files. The helper writes a load status line before the final answer. Treat a partial report from a failed command as incomplete. Stop on a routing mismatch. No automatic fallback is configured by this toolkit.
+
+## 4. Start the parent and give it the goal
+
+```bash
+codex --profile parent
+```
+
+Check /status for gpt-6.2-sol with low reasoning effort. Paste the following, replacing the bracketed goal.
+
+> My goal is [describe the work]. Read .agents/STATE.json, .agents/PLAN.json and the latest successful T001 report in .agents/results. Check its claims against source. Complete .agents/tasks/T002.md and prepare the first implementation task. Follow the project rules and keep orchestration artifacts private.
+
+Review the plan. Tell the parent to implement the agreed task when ready. For subsequent local audits, copy .agents/tasks/TEMPLATE.md to a new task ID, add the assignment and dependencies to PLAN.json, and repeat step 3 with that ID and a fresh output filename. The parent records decisions, evidence, blockers and the next task. Workers never delegate. Use separate worktrees for parallel writers and initialize a private handoff in each as needed.
+
+## 5. Save and resume
+
+Review and commit private handoff changes independently. The private repository ignores results and evidence. Save a sanitized summary in STATE.json before switching machines.
+
+```bash
+git -C .agents status --short
+git -C .agents add .gitignore PROJECT.md STATE.json PLAN.json DECISIONS.md tasks
+git -C .agents diff --cached
+git -C .agents commit -m "Record project handoff"
+```
+
+On a later day open WSL in the target project. Start a fresh parent with this command.
+
+```bash
+codex --profile parent 'Read .agents/STATE.json, .agents/PLAN.json and the active task. Check the current Git baseline and resume from the recorded next step.'
+```
+
+A second clone needs its own local exclusion and a copy or clone of the private handoff. Back up that repository privately. This toolkit contains blank templates only.
+
+## GPU sharing
+
+```bash
+hybrid status
+hybrid unload
+hybrid load
+```
+
+For manual GPU sessions, unload first and leave Strata unloaded until finished. For a foreground GPU command use `hybrid gpu COMMAND ARGUMENTS`. For example, `hybrid gpu /usr/bin/true` exercises the unload gate. The helper refuses a busy request or unconfirmed state. The next local audit loads Qwen again. The lock covers only cooperating commands on this WSL account, for the lifetime of the foreground command. A browser or direct API client can bypass it. A command that submits a background job releases the lock before that job finishes.
+
+## Machine setup for a fresh installation
+
+1. Install Git, Python 3.11 or newer and Codex CLI in WSL. Sign in for cloud access. Run `codex exec --help` and check that --profile layers a NAME.config.toml file over the base config. This layout was checked with CLI 0.177.4.
+2. Install Strata on Windows and start the model on loopback port 8080. The supplied profile expects qwen4-35b-a3b-ud-q4_k_xl and a 32768-token context. From WSL run `curl -fsS http://127.0.0.1:8080/v1/models`. Check the ID, context and single-model status. Keep the server private. The helper expects the Strata models, load and unload endpoints and unauthenticated loopback access.
+3. Inspect shared/. If using different settings, align the URL in strata.toml and hybrid, model ID in hybrid and local.config.toml, and context settings in local.config.toml. Check cloud model availability in the CLI picker. Back up existing instructions and configuration before any manual merges.
+4. From the toolkit root run the installer below. It creates missing files and refuses conflicting ones. If config.toml already exists, merge the provider table from shared/strata.toml into it once. Append shared/AGENTS.md to any existing global policy once. For conflicting profiles or helper, review the differences and resolve them manually. Rerun after resolving conflicts.
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+python3 setup.py install
+hybrid status
+```
+
+The installer copies shared/hybrid to ~/.local/bin and the profiles and conditional AGENTS.md to CODEX_HOME (default ~/.codex). Persist the PATH addition in your shell startup file if needed. Updating this checkout does not automatically update installed copies.
+
+5. Verify local tool calling with disposable data before sending any project context. Check that the model used a shell tool and returned the same random bytes shown by cat. If this fails, verify Strata supports streamed Responses API tool calls. Check for inherited integrations and avoid sending sensitive data during troubleshooting.
+
+```bash
+(
+  set -e
+  cd "$(mktemp -d)"
+  git init -q
+  head -c 12 /dev/urandom | od -An -tx1 > probe.txt
+  hybrid local 'Read probe.txt using a shell tool and return its exact contents.'
+  cat probe.txt
+)
+```
+
+6. Return to step 1. Model weights, vendor runtimes, credentials and cloud subscriptions are external prerequisites.

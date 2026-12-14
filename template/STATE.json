@@ -1,0 +1,10 @@
+{
+  "base": null,
+  "active_task": "T001",
+  "phase": "orientation",
+  "completed": [],
+  "pending": ["Review the first audit and define the next task"],
+  "blockers": [],
+  "evidence": [],
+  "next": "Run the read-only orientation audit, then start the parent."
+}

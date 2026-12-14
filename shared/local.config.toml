@@ -1,0 +1,4 @@
+model = "qwen4-35b-a3b-ud-q4_k_xl"
+model_provider = "strata"
+model_context_window = 32768
+model_auto_compact_token_limit = 24576
