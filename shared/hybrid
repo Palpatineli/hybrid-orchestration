@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Serialize cooperative Strata and GPU use by the current WSL user."""
+import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import uuid
 import sys
 import time
 import urllib.request
@@ -40,13 +43,155 @@ def ensure(target):
     print("Strata", target, flush=True)
 
 
+EFFORTS = ("none", "low", "medium", "high")
+HANDOFF = Path(".agents")
+
+
+def read_object(name):
+    path = HANDOFF / name
+    if HANDOFF.is_symlink() or path.is_symlink() or not path.is_file():
+        sys.exit(f"Expected a regular {path}")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        sys.exit(f"Expected an object in {path}")
+    return data
+
+
+def assignment(task_id):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", task_id):
+        sys.exit("Invalid task ID.")
+    state = read_object("STATE.json")
+    tasks = read_object("PLAN.json").get("tasks")
+    if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
+        sys.exit("Invalid task list.")
+    matches = [t for t in tasks if t.get("id") == task_id]
+    if len(matches) != 1:
+        sys.exit("Expected exactly one matching task.")
+    task = matches[0]
+    if task.get("route") != "local" or task.get("allowed_writes") != []:
+        sys.exit("Expected a local task with empty allowed_writes.")
+    deps = task.get("depends_on", [])
+    done = state.get("completed", [])
+    if (not isinstance(done, list) or not isinstance(deps, list)
+            or any(not isinstance(d, str) or d == task_id or d not in done for d in deps)):
+        sys.exit("Invalid or incomplete dependencies.")
+    effort = task.get("reasoning_effort")
+    if "reasoning_effort" in task and effort not in EFFORTS:
+        sys.exit("Invalid reasoning_effort.")
+    packet = task.get("packet")
+    if not isinstance(packet, str) or not re.fullmatch(r"\.agents/tasks/[A-Za-z0-9_][A-Za-z0-9_.-]*\.md", packet):
+        sys.exit("Expected a Markdown file directly under .agents/tasks.")
+    path = Path(packet)
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        sys.exit("Missing or symlinked task packet.")
+    return f"Read {packet} and perform only that read-only assignment. Do not delegate.", effort
+
+
+def parse_local(action, args):
+    parser = argparse.ArgumentParser(prog=f"hybrid {action}", allow_abbrev=False)
+    parser.add_argument("--metrics", action="store_true")
+    parser.add_argument("--retry-count", type=int, default=0)
+    if action == "task":
+        parser.add_argument("task")
+    else:
+        parser.add_argument("--effort", choices=EFFORTS)
+        parser.add_argument("prompt")
+    # Preserve legacy single quoted prompts, even if they start with a dash.
+    if action == "local" and len(args) == 1 and args[0] not in ("--help", "-h", "--metrics", "--effort", "--retry-count"):
+        args = ["--", *args]
+    opts = parser.parse_args(args)
+    if opts.retry_count < 0 or (opts.retry_count and not opts.metrics):
+        parser.error("Use a nonnegative retry count with --metrics.")
+    if action == "task":
+        opts.prompt, opts.effort = assignment(opts.task)
+    if not opts.prompt.strip():
+        parser.error("Empty prompt.")
+    if opts.metrics:
+        folder = HANDOFF / "evidence"
+        if HANDOFF.is_symlink() or folder.is_symlink() or not folder.is_dir():
+            parser.error("Expected a real .agents/evidence directory.")
+        opts.record = folder / f"run-{uuid.uuid4().hex}.json"
+    return opts
+
+
+def run_local(opts, lock):
+    cmd = ["codex", "exec", "--profile", "local", "--sandbox", "read-only", "--ephemeral"]
+    if opts.effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{opts.effort}"'])
+    if opts.metrics:
+        cmd.append("--json")
+    cmd.extend(["--", opts.prompt])
+    if not opts.metrics:
+        return subprocess.run(cmd, pass_fds=(lock.fileno(),)).returncode
+    started = time.monotonic()
+    totals = {}
+    calls = 0
+    answer = None
+    complete = False
+    with subprocess.Popen(cmd, pass_fds=(lock.fileno(),), stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            event = json.loads(line)
+            item = event.get("item", {})
+            if event.get("type") == "item.completed":
+                if item.get("type") == "agent_message":
+                    answer = item.get("text")
+                elif item.get("type") in ("command_execution", "mcp_tool_call"):
+                    calls += 1
+            elif event.get("type") == "turn.completed":
+                complete = True
+                for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
+                    value = (event.get("usage") or {}).get(key)
+                    if isinstance(value, int):
+                        totals[key] = totals.get(key, 0) + value
+    code = proc.returncode or (0 if complete and answer else 1)
+    record = dict(task=getattr(opts, "task", None), requested_effort=opts.effort,
+                  elapsed_seconds=round(time.monotonic() - started, 3), exit_code=code,
+                  retry_count=opts.retry_count, verified=None, tool_calls=calls, **totals)
+    with opts.record.open("x") as out:
+        json.dump(record, out, indent=2)
+        out.write("\n")
+    print("Metrics", opts.record, file=sys.stderr)
+    if not code:
+        print(answer)
+    else:
+        print("Local execution failed or returned no complete answer.", file=sys.stderr)
+    return code
+
+
+def probe(level):
+    """Synthetic, non-streaming control for comparison with Codex runs."""
+    payload = dict(model=model, reasoning={"effort": level}, stream=False,
+                   input="Compute 17 * 23 - 12. Return only the integer.")
+    request = urllib.request.Request(url + "responses", json.dumps(payload).encode(),
+                                     {"Content-Type": "application/json"})
+    start = time.monotonic()
+    with client.open(request, timeout=180) as response:
+        data = json.load(response)
+    if data.get("model") != model or data.get("status") != "completed":
+        sys.exit("Unexpected model or incomplete Strata response.")
+    answer = "".join(part["text"] for item in data["output"] if item["type"] == "message"
+                     for part in item["content"] if part["type"] == "output_text")
+    usage = data.get("usage") or {}
+    details = usage.get("output_tokens_details") or {}
+    print(json.dumps(dict(case="direct", requested_effort=level,
+                          elapsed_seconds=round(time.monotonic() - start, 3),
+                          output_tokens=usage.get("output_tokens"),
+                          reasoning_output_tokens=details.get("reasoning_tokens"),
+                          tool_calls=0, verified=answer.strip() == "379")))
+
+
 def main():
     action, *args = sys.argv[1:] or ["help"]
-    if action == "status":
+    if action == "status" and not args:
         print(status())
         return
-    if action not in ("local", "load", "unload", "gpu") or (action in ("gpu", "local")) != bool(args):
-        sys.exit("Usage: hybrid status|load|unload | hybrid gpu COMMAND ... | hybrid local PROMPT")
+    opts = None
+    if action in ("local", "task"):
+        opts = parse_local(action, args)
+    elif action == "probe" and len(args) == 1 and args[0] in EFFORTS:
+        pass
+    elif not ((action in ("load", "unload") and not args) or (action == "gpu" and args)):
+        sys.exit("Usage: hybrid status|load|unload | hybrid gpu COMMAND ... | hybrid local [--effort LEVEL] PROMPT | hybrid task ID | hybrid probe LEVEL")
     folder = Path.home() / ".cache" / "hybrid-codex"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (folder / "slot.lock").open("a") as lock:
@@ -54,11 +199,15 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Another hybrid command holds the GPU slot.")
-        ensure("loaded" if action in ("local", "load") else "unloaded")
-        if action == "local":
-            if len(args) != 1:
-                sys.exit("Pass one quoted prompt.")
-            args = ["codex", "exec", "--profile", "local", "--sandbox", "read-only", "--ephemeral", "--", args[0]]
+        ensure("loaded" if opts or action in ("load", "probe") else "unloaded")
+        if action == "probe":
+            return probe(args[0])
+        if opts:
+            code = run_local(opts, lock)
+            # Codex helpers can inherit the descriptor beyond foreground exit.
+            # Preserve inherited protection if the launcher itself dies early.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            sys.exit(code)
         if args:
             sys.exit(subprocess.run(args, pass_fds=(lock.fileno(),)).returncode)
 

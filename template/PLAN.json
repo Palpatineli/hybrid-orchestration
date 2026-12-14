@@ -1,7 +1,7 @@
 {
   "mode": "manual, serial",
   "tasks": [
-    {"id": "T001", "route": "local", "depends_on": [], "allowed_writes": [], "packet": ".agents/tasks/T001.md"},
+    {"id": "T001", "route": "local", "reasoning_effort": "low", "depends_on": [], "allowed_writes": [], "packet": ".agents/tasks/T001.md"},
     {"id": "T002", "route": "parent", "depends_on": ["T001"], "allowed_writes": [".agents/"], "packet": ".agents/tasks/T002.md"}
   ]
 }

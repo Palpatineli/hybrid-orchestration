@@ -77,5 +77,123 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(brief.read_text(), "Existing brief")
 
 
+    def launcher(self, *args, success=True):
+        launch = ("import runpy,sys; main=runpy.run_path(sys.argv.pop(1))['main']; "
+                  "main.__globals__['ensure']=lambda target: None; main()")
+        result = subprocess.run([sys.executable, "-c", launch, ROOT / "shared/hybrid", *args],
+                                env=self.env, cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        return result
+
+    def fake_codex(self):
+        stub = self.home / "codex"
+        stub.write_text("""#!/usr/bin/env python3
+import json, sys
+if "--json" not in sys.argv:
+    print(json.dumps(sys.argv[1:]))
+    sys.exit()
+print(json.dumps(dict(type="item.completed", item=dict(type="command_execution"))))
+print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text="synthetic answer"))))
+print(json.dumps(dict(type="turn.completed", usage=dict(output_tokens=42))))
+""")
+        stub.chmod(0o700)
+        self.env["PATH"] = str(self.home) + os.pathsep + self.env["PATH"]
+
+    def test_efforts_metrics_and_lock(self):
+        import fcntl
+        self.setup_tool("init", self.project)
+        self.fake_codex()
+        self.assertNotIn("-c", json.loads(self.launcher("local", "legacy").stdout))
+        for level in ("none", "low", "medium", "high"):
+            argv = json.loads(self.launcher("local", "--effort", level, "hello").stdout)
+            self.assertIn(f'model_reasoning_effort="{level}"', argv)
+            self.assertEqual(argv[:6], ["exec", "--profile", "local", "--sandbox", "read-only", "--ephemeral"])
+        self.launcher("local", "--effort", "bad", "hello", success=False)
+        result = self.launcher("task", "T001", "--metrics", "--retry-count", "1")
+        self.assertEqual(result.stdout.strip(), "synthetic answer")
+        record, = (self.agents / "evidence").glob("run-*.json")
+        self.assertNotIn("synthetic", record.read_text())
+        saved = json.loads(record.read_text())
+        self.assertEqual((saved["task"], saved["requested_effort"], saved["retry_count"],
+                          saved["output_tokens"], saved["tool_calls"]), ("T001", "low", 1, 42, 1))
+        self.assertIsNone(saved["verified"])
+        with (self.home / ".cache/hybrid-codex/slot.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("GPU slot", self.launcher("task", "T001", success=False).stderr)
+
+    def test_task_validation(self):
+        self.setup_tool("init", self.project)
+        self.fake_codex()
+        plan = self.agents / "PLAN.json"
+        task = json.loads(plan.read_text())["tasks"][0]
+        self.launcher("task", "T002", success=False)
+        self.launcher("task", "../T001", success=False)
+        for change in (dict(allowed_writes=["."]), dict(reasoning_effort="bad"),
+                       dict(depends_on=["T002"]), dict(packet=".agents/tasks/../PROJECT.md"),
+                       dict(packet=".agents/tasks/missing.md")):
+            plan.write_text(json.dumps(dict(tasks=[task | change])))
+            self.launcher("task", "T001", success=False)
+        plan.write_text(json.dumps(dict(tasks=[task, task])))
+        self.launcher("task", "T001", success=False)
+        del task["reasoning_effort"]
+        plan.write_text(json.dumps(dict(tasks=[task])))
+        self.assertNotIn("-c", json.loads(self.launcher("task", "T001").stdout))
+        packet = self.project / task["packet"]
+        packet.unlink()
+        packet.symlink_to(self.agents / "PROJECT.md")
+        self.launcher("task", "T001", success=False)
+
+    def test_direct_control_and_matrix(self):
+        import benchmark
+        import contextlib
+        import io
+        import runpy
+        from unittest.mock import patch
+
+        helper = runpy.run_path(str(ROOT / "shared/hybrid"))
+        response = dict(model=helper["model"], status="completed", usage={},
+                        output=[dict(type="message", content=[dict(type="output_text", text="379")])])
+        output = io.StringIO()
+        with patch.object(helper["client"], "open", return_value=io.StringIO(json.dumps(response))) as request:
+            with contextlib.redirect_stdout(output):
+                helper["probe"]("medium")
+            self.assertEqual(json.loads(request.call_args.args[0].data)["reasoning"]["effort"], "medium")
+            self.assertTrue(json.loads(output.getvalue())["verified"])
+
+        def synthetic(folder, case, level):
+            self.assertTrue((folder / ".git").is_dir())
+            return dict(case=case, requested_effort=level, tool_calls=1, elapsed_seconds=1, verified=True)
+
+        for flags, count in [([], 26), (["--case", "direct"], 8)]:
+            path = self.home / f"{count}.jsonl"
+            with patch.object(benchmark, "trial", synthetic), contextlib.redirect_stdout(output):
+                with patch.object(sys, "argv", ["benchmark", "run", str(path), "--repeat", "2", *flags]):
+                    benchmark.main()
+                    with self.assertRaises(FileExistsError):
+                        benchmark.main()
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(len(rows), count)
+            self.assertNotEqual(rows[0]["requested_effort"], rows[count // 2]["requested_effort"])
+
+    def test_benchmark_scoring(self):
+        import benchmark
+        from unittest.mock import patch
+
+        def fake(command, cwd, **kwargs):
+            record = dict(tool_calls=1, requested_effort="low", elapsed_seconds=2)
+            (cwd / ".agents/evidence/run-test.json").write_text(json.dumps(record))
+            token = (cwd / "probe.txt").read_text().strip()
+            return subprocess.CompletedProcess(command, 0, "Strata loaded\n" + token + " 10")
+
+        (self.agents / "evidence").mkdir(parents=True)
+        with patch.object(benchmark.subprocess, "run", fake):
+            self.assertTrue(benchmark.trial(self.project, "trace", "low")["verified"])
+            self.assertFalse(benchmark.trial(self.project, "defect", "low")["verified"])
+        report = self.home / "samples.jsonl"
+        report.write_text(json.dumps(dict(case="trace", tool_calls=1, requested_effort="low",
+                                          elapsed_seconds=2, verified=True)) + "\n")
+        self.assertIn("trace low 1/1", self.command(sys.executable, ROOT / "benchmark.py", "summary", report))
+
+
 if __name__ == "__main__":
     unittest.main()

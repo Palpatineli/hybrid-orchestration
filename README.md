@@ -52,7 +52,7 @@ Stop other GPU workloads before loading Qwen. Use the project root.
 ```bash
 mkdir -p .agents/results .agents/evidence
 report=".agents/results/T001-$(date +%Y%m%d-%H%M%S).md"
-hybrid local 'Read .agents/tasks/T001.md and perform only the read-only orientation audit. Do not delegate.' > "$report" && cat "$report"
+hybrid task T001 --metrics > "$report" && cat "$report"
 ```
 
 Check that the command succeeded, the CLI selected the local Strata provider and the report cites real files. The helper writes a load status line before the final answer. Treat a partial report from a failed command as incomplete. Stop on a routing mismatch. No automatic fallback is configured by this toolkit.
@@ -68,6 +68,31 @@ Check /status for gpt-6.2-sol with low reasoning effort. Paste the following, re
 > My goal is [describe the work]. Read .agents/STATE.json, .agents/PLAN.json and the latest successful T001 report in .agents/results. Check its claims against source. Complete .agents/tasks/T002.md and prepare the first implementation task. Follow the project rules and keep orchestration artifacts private.
 
 Review the plan. Tell the parent to implement the agreed task when ready. For subsequent local audits, copy .agents/tasks/TEMPLATE.md to a new task ID, add the assignment and dependencies to PLAN.json, and repeat step 3 with that ID and a fresh output filename. The parent records decisions, evidence, blockers and the next task. Workers never delegate. Use separate worktrees for parallel writers and initialize a private handoff in each as needed.
+
+### Assign local reasoning effort
+
+The parent chooses the lowest effort likely to meet the evidence requirements when planning each task. The operator launches one assignment at a time. The helper never chooses a provider, retries or changes the plan on the worker's behalf.
+
+| PLAN.json reasoning_effort | Good starting point |
+|---|---|
+| `none` | Exact extraction after confirming reliable tool use |
+| `low` | Orientation, summaries and simple inspection |
+| `medium` | Multi-file tracing, test analysis and consistency checks |
+| `high` | Subtle defects, concurrency and conflicting explanations |
+
+These are [Strata Responses API](https://github.com/InnateC/Strata-Qwen/blob/main/docs/DETAILS.md) values. [Qwen4 native labels](https://huggingface.co/Qwen/Qwen4-35B-A3B) differ. Effort guides reasoning without imposing a token limit. The local profile and context budget stay the same.
+
+```bash
+hybrid local 'Summarize the README.'
+hybrid local --effort low 'List documented build prerequisites.'
+hybrid task T003 --metrics
+```
+
+Run from the initialized project root. A planned task needs a unique ID (letters, digits, underscores and hyphens, starting with a letter or digit, up to 64 characters), route `local`, explicit `allowed_writes: []` and a regular Markdown packet such as `.agents/tasks/T003.md`. Use simple filenames directly under tasks. Record prerequisite IDs as strings in STATE.json completed after parent verification. The operator chooses the ID explicitly. The helper checks dependencies but does not change active_task. A missing effort inherits the previous configuration. An invalid value stops before loading. For ad hoc prompts beginning with a dash, use `hybrid local -- '...'`.
+
+Review the cited evidence. Fix missing inputs, oversized scope or tool failures first. If reasoning was insufficient, record why, raise the plan effort one step and launch manually with `hybrid task T003 --metrics --retry-count 1`. Stop after two materially different failed attempts and return evidence to the parent. No automatic escalation occurs.
+
+With `--metrics`, the launcher consumes Codex JSON events, prints the final answer after the load line and sends the record path to stderr. Each .agents/evidence/run-*.json contains the task ID, requested effort (null means inherited), elapsed seconds excluding model load, exit code, operator-supplied retry count, observed command and MCP calls, and available token counts. No prompts, answers or reasoning traces are stored in metrics. Interrupted runs may lack a record. After checking the answer, set verified from null to true or false in that record. Keep evidence ignored and review existing tracking rules.
 
 ## 5. Save and resume
 
@@ -127,6 +152,28 @@ The installer copies shared/hybrid to ~/.local/bin and the profiles and conditio
 ```
 
 6. Return to step 1. Model weights, vendor runtimes, credentials and cloud subscriptions are external prerequisites.
+
+## Benchmarking and upgrades
+
+For existing installations compare shared/hybrid with ~/.local/bin/hybrid, back up and update the installed executable, then merge the local reasoning section from shared/AGENTS.md into the Codex home policy. Rerun setup.py install to check conflicts. No profile changes are needed. Existing task lists are preserved. Add effort fields during planning and review old packet names and completed IDs before using hybrid task. The original hybrid local command remains available.
+
+From the toolkit checkout run `python3 -B probe_effort.py` with Codex installed. It uses a temporary home, the repository profiles and a loopback mock to check that Codex forwards all four effort values and returns a final answer. It skips Strata and the GPU gate. Repeat after CLI upgrades because the configuration override flag is deprecated.
+
+For live checks use an idle GPU, the installed local profile and the intended Strata preset. Check the provider and the random-file test above first. The benchmark runs shared/hybrid from this checkout and creates a disposable Git repository per trial. Each trial holds the normal lock independently. The model stays loaded. Run these commands from an initialized project with TOOLKIT set as in step 1. Choose fresh output names.
+
+```bash
+python3 -B "$TOOLKIT/benchmark.py" run .agents/evidence/direct.jsonl --case direct
+python3 -B "$TOOLKIT/benchmark.py" run .agents/evidence/tools.jsonl --case extract --effort none --effort low --effort medium --effort high
+python3 -B "$TOOLKIT/benchmark.py" run .agents/evidence/suite.jsonl --repeat 3
+python3 -B "$TOOLKIT/benchmark.py" summary .agents/evidence/suite.jsonl
+python3 -B "$TOOLKIT/benchmark.py" summary .agents/evidence/run-*.json
+```
+
+The direct control sends a small arithmetic request to Strata without Codex and records available reasoning-token counts. It requires non-streaming Responses support. Success establishes request acceptance and answer correctness. Confirm the effective template setting separately in your Strata build. Easy questions can elicit identical behavior at different levels.
+
+The standard suite runs 13 Codex trials per repetition. Extraction uses none and low, orientation uses none through medium, trace and defect use low through high, and conflict uses medium and high. Repeat --case or --effort to select subsets or override the matrix. Order rotates across repeats. Each answer must include a fresh random token read from disk, match the expected answer exactly and have a recorded tool call. A formatting error counts as a failure. A helper failure stops the suite and preserves finished rows. Inspect failures before interpreting timings.
+
+Summary works offline. Compare pass rates first, then median elapsed seconds, aggregate seconds per verified pass (including failed attempts) and mean tool calls. Unreviewed rows suppress seconds per pass. Compare runs on the same machine and preset. Token counts, when reported, remain in the raw metrics. Use repeated results and reviewed project outcomes to adjust future assignments. The benchmark never edits routing policy. Unload with hybrid unload when finished if needed.
 
 ## Maintaining this toolkit
 
