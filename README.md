@@ -27,7 +27,21 @@ git status --short
 git -C .agents status --short
 ```
 
-The initializer records HEAD, adds a local exclusion to Git's info/exclude and creates an independent Git repository at .agents. It stops if .agents already exists or is tracked. Inspect an existing handoff and skip initialization when resuming. Project files and any existing project AGENTS.md stay in place. The Git exclusion applies only to Git. Check packaging and sync rules separately if they include hidden folders.
+### First step after merging an existing folder
+
+Run the cleanup command printed by the initializer **before starting any project task**. If you already have a parent session, paste this prompt there instead.
+
+> Edit only the handoff in .agents. Compare MERGE-REVIEW.md if present. Deduplicate and compress the agent files. Preserve project-specific constraints, decision history, active work, task IDs, progress and evidence references. Reconcile template tasks with existing plans. Validate JSON, dependencies and packet paths. Flag ambiguous conflicts, show the changes and stop.
+
+Review the diff and untracked files, including the active task and next action. Remove the generated .agents/MERGE-REVIEW.md after accepting the cleanup and before committing. Resume an existing plan at its actual active task. Steps 3 and 4 below illustrate a fresh project.
+
+The initializer performs a mechanical merge. Differing Markdown and JSON templates are collected in MERGE-REVIEW.md so both versions are available without inserting competing instructions into live task files. No AI runs automatically.
+
+- Missing directories and template files are created. Existing nonempty Markdown and task packets win, including custom T001 and T002. Check the actual active task before following the example below.
+- STATE.json and PLAN.json receive missing top-level keys. Existing values, task lists, progress, custom keys and baseline take priority. The initial baseline defaults to HEAD. Invalid JSON and non-object formats are reported and preserved.
+- Missing results and evidence exclusions are appended to the handoff .gitignore. Existing files already tracked by Git stay tracked.
+- For a private folder, the initializer adds a local Git exclusion and creates a separate repository only if needed. Existing nested Git history is preserved. If the project already tracks .agents, additions are visible to the project repository. In that case skip the separate handoff commit instructions and review privacy before staging any files.
+- Use real directories for .agents, tasks, results and evidence. The initializer skips conflicting file paths and symlinked files. The Git exclusion applies only to Git. Check packaging and sync rules separately.
 
 Fill in .agents/PROJECT.md with the goal and constraints you know, or ask the parent to fill it during T002. Keep private data, raw logs and secrets out of handoff files.
 
@@ -113,3 +127,7 @@ The installer copies shared/hybrid to ~/.local/bin and the profiles and conditio
 ```
 
 6. Return to step 1. Model weights, vendor runtimes, credentials and cloud subscriptions are external prerequisites.
+
+## Maintaining this toolkit
+
+Start with [AGENTS.md](AGENTS.md) for the design decisions, file ownership and handoff checklist. Run `python3 -B test_setup.py` for offline installation and merge checks in disposable directories.
