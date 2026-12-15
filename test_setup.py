@@ -143,14 +143,16 @@ class SetupTest(unittest.TestCase):
 
 
     def launcher(self, *args, success=True):
-        launch = ("import runpy,sys; main=runpy.run_path(sys.argv.pop(1))['main']; "
-                  "main.__globals__['ensure']=lambda target: None; main()")
+        launch = ("import runpy,sys; from pathlib import Path; main=runpy.run_path(sys.argv.pop(1))['main']; "
+                  "main.__globals__.update(ensure=lambda target: None, "
+                  "runtime_dir=lambda prefix: Path.home()/prefix, status=lambda: 'unloaded'); main()")
         result = subprocess.run([sys.executable, "-c", launch, ROOT / "shared/hybrid", *args],
                                 env=self.env, cwd=self.project, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return result
 
     def fake_codex(self):
+        self.setup_tool("install")
         stub = self.home / "codex"
         stub.write_text("""#!/usr/bin/env python3
 import json, sys
@@ -185,6 +187,45 @@ print(json.dumps(dict(type="turn.completed", usage=dict(output_tokens=42))))
         with (self.home / ".cache/hybrid-codex/slot.lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertIn("GPU slot", self.launcher("task", "T001", success=False).stderr)
+
+    def test_readonly_home_shares_gpu_lock(self):
+        import errno
+        import runpy
+        from unittest.mock import patch
+
+        helper = runpy.run_path(str(ROOT / "shared/hybrid"))
+        with patch.dict(helper["gpu_slot"].__wrapped__.__globals__,
+                        runtime_dir=lambda prefix: self.home / prefix):
+            first = self.home / "first"
+            second = self.home / "second"
+            original_open = os.open
+
+            def readonly(path, flags, mode=0o777):
+                if path == first / ".cache/hybrid-codex/slot.lock" and flags & os.O_CREAT:
+                    raise OSError(errno.EROFS, "read-only fixture")
+                return original_open(path, flags, mode)
+
+            with patch("os.open", side_effect=readonly), patch("sys.stderr"):
+                with patch.object(Path, "home", return_value=first), helper["gpu_slot"]() as fds:
+                    self.assertEqual(len(fds), 1)
+                    with patch.object(Path, "home", return_value=second):
+                        with self.assertRaisesRegex(RuntimeError, "holds the GPU slot"):
+                            with helper["gpu_slot"]():
+                                self.fail("Second launcher acquired the shared lock")
+                legacy = first / ".cache/hybrid-codex/slot.lock"
+                os.close(original_open(legacy, os.O_CREAT | os.O_WRONLY, 0o600))
+                with patch.object(Path, "home", return_value=first), helper["gpu_slot"]() as fds:
+                    self.assertEqual(len(fds), 2)
+
+    def test_doctor_reports_masked_socket_and_checks_strata(self):
+        self.fake_codex()
+        socket_dir = self.home / "codex-daemon"
+        socket_dir.mkdir(mode=0)
+        result = self.launcher("doctor", success=False)
+        self.assertIn("outer sandbox may be masking it", result.stderr)
+        self.assertIn("Strata:", result.stderr + result.stdout)
+        self.assertEqual(socket_dir.stat().st_mode & 0o777, 0)
+        self.assertIn("outer sandbox", self.launcher("local", "fixture", success=False).stderr)
 
     def test_task_validation(self):
         self.setup_tool("init", self.project)

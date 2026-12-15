@@ -179,6 +179,14 @@ The installer copies shared/hybrid to ~/.local/bin and the profiles and conditio
 
 6. Return to step 1. Model weights, vendor runtimes, credentials and cloud subscriptions are external prerequisites.
 
+## Diagnose launcher and sandbox problems
+
+Run `hybrid doctor` from the same shell and working directory as the failing run. It checks the GPU lock, Codex executable and readable profile files, the socket directory, and Strata model discovery. It exits nonzero if a check fails. It can create private runtime directories and the lock file. It does not launch Codex, load or unload Strata, or run inference. A passing check does not exercise the worker's shell. Use the random-file probe above for that.
+
+Updated launchers share `/tmp/hybrid-codex-UID/slot.lock` even if HOME, XDG_CACHE_HOME or TMPDIR differs. They also take the old lock under HOME where possible, opening an existing lock read-only if needed. If the old lock cannot be created because HOME is read-only and the file is absent, the launcher warns and uses the shared lock. Upgrade all copies before mixing launches across environments. Copies using different /tmp mounts cannot share the new lock. Run GPU and Strata commands in the same environment.
+
+Before a local run, hybrid checks the Linux Codex socket directory `/tmp/codex-daemon-UID`. If the outer sandbox masks it, run hybrid from a plain shell or fix the mount so Codex can use a writable directory owned by your UID with mode 0700. Hybrid leaves existing directories and mounts alone and keeps the Codex sandbox read-only. It uses the configured HOME and CODEX_HOME without rewriting them or linking auth files. If your outer environment requires a writable home for Codex itself, configure that environment explicitly.
+
 ## Benchmarking and upgrades
 
 Use the upgrade instructions above for existing sessions. The original hybrid local command remains available.

@@ -45,6 +45,7 @@ def install():
 
 # Exact releases only. Never overwrite a locally modified helper or policy block.
 OLD_HELPERS = {
+    "1624fdfb2309e42d87f6d8232dfea0b475e2741b6b287fa0d02e0d053a91311d",
     "527f63ba362f5ac8c17622113e1a4f01455f153e395426352c9a49b5337b2165",
     "619829f672d0e476cd40577449ef7b96c32e9b7a9c8ecb7244982dc8e6d3e6e5",
     "30b2034f94594ee49e3f0b7e17433c657d978d32b7b6174c0afc0b9f622e9f07",

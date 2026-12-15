@@ -46,9 +46,10 @@ def main():
         failed = False
         for effort in ("none", "low", "medium", "high"):
             server.seen = []
-            # Exercise the repository launcher with only the GPU gate stubbed.
-            launch = ("import runpy,sys; main=runpy.run_path(sys.argv.pop(1))['main']; "
-                      "main.__globals__['ensure']=lambda target: None; main()")
+            # Exercise the repository launcher with isolated runtime paths and no Strata load.
+            launch = ("import runpy,sys; from pathlib import Path; main=runpy.run_path(sys.argv.pop(1))['main']; "
+                      "main.__globals__.update(ensure=lambda target: None, "
+                      "runtime_dir=lambda prefix: Path.home()/prefix); main()")
             (home / ".agents/evidence").mkdir(parents=True, exist_ok=True)
             result = subprocess.run([sys.executable, "-c", launch, ROOT / "shared/hybrid",
                                      "local", "--metrics", "--effort", effort, "Reply OK."],

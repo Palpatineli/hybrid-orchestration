@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Serialize cooperative Strata and GPU use by the current WSL user."""
 import argparse
+from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
-import uuid
 import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 
 url = "http://127.0.0.1:8080/v1/"
 model = "qwen4-35b-a3b-ud-q4_k_xl"
@@ -21,7 +25,7 @@ client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def api(action):
     body = None if action == "models" else json.dumps({"model": model}).encode()
     request = urllib.request.Request(url + action, body, {"Content-Type": "application/json"})
-    with client.open(request, timeout=90) as response:
+    with client.open(request, timeout=5 if action == "models" else 90) as response:
         return json.load(response)
 
 
@@ -170,7 +174,7 @@ def parse_local(action, args):
     return opts
 
 
-def run_local(opts, lock):
+def run_local(opts, fds):
     cmd = ["codex", "exec", "--profile", "local", "--sandbox", "read-only", "--ephemeral"]
     if opts.effort:
         cmd.extend(["-c", f'model_reasoning_effort="{opts.effort}"'])
@@ -178,13 +182,13 @@ def run_local(opts, lock):
         cmd.append("--json")
     cmd.extend(["--", opts.prompt])
     if not opts.metrics:
-        return subprocess.run(cmd, pass_fds=(lock.fileno(),)).returncode
+        return subprocess.run(cmd, pass_fds=fds).returncode
     started = time.monotonic()
     totals = {}
     calls = 0
     answer = None
     complete = False
-    with subprocess.Popen(cmd, pass_fds=(lock.fileno(),), stdout=subprocess.PIPE, text=True) as proc:
+    with subprocess.Popen(cmd, pass_fds=fds, stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             event = json.loads(line)
             item = event.get("item", {})
@@ -245,11 +249,113 @@ astra for cloud-eligible expert reviews, architecture or unresolved defects. Use
 Report blockers. Record sanitized evidence, route, attempts and outcome. Follow project checks. Mark only verified tasks completed, update active_task and next, dispatch ready work. End with next task, blockers and evidence."""
 
 
+def runtime_dir(prefix):
+    return Path("/tmp") / f"{prefix}-{os.getuid()}"
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise RuntimeError(f"{path} must be a user-owned directory with mode 0700.")
+
+
+def codex_preflight():
+    if shutil.which("codex") is None:
+        raise RuntimeError("codex is missing from PATH.")
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    for name in ("config.toml", "local.config.toml"):
+        path = home / name
+        try:
+            with path.open("rb"):
+                pass
+        except OSError as error:
+            raise RuntimeError(f"Cannot read {path}. Check CODEX_HOME and run setup.py install.") from error
+
+    path = runtime_dir("codex-daemon")
+    try:
+        private_dir(path)
+        # Check actual writes. Permission bits alone cannot detect a read-only mount.
+        with tempfile.TemporaryFile(dir=path):
+            pass
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(
+            f"Codex socket directory preflight failed at {path}: {error} "
+            "An outer sandbox may be masking it. Run from a plain shell or fix the outer mount. "
+            "The directory must be writable, owned by your UID and mode 0700."
+        ) from error
+
+
+def open_lock(stack, path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Expected a regular lock file owned by your UID at {path}.")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise RuntimeError(f"Another hybrid command holds the GPU slot ({path}).") from error
+    return fd
+
+
+@contextmanager
+def gpu_slot():
+    # Every updated launcher takes the same lock, regardless of HOME, XDG or TMPDIR.
+    canonical = runtime_dir("hybrid-codex")
+    legacy = Path.home() / ".cache/hybrid-codex"
+    with ExitStack() as stack:
+        private_dir(canonical)
+        fds = [open_lock(stack, canonical / "slot.lock", os.O_RDWR | os.O_CREAT)]
+        try:
+            legacy.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = open_lock(stack, legacy / "slot.lock", os.O_RDWR | os.O_CREAT)
+        except OSError as error:
+            if error.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                raise
+            # Linux flock can lock an existing regular file opened read-only.
+            try:
+                fd = open_lock(stack, legacy / "slot.lock", os.O_RDONLY)
+            except FileNotFoundError:
+                fd = None
+            print(f"Warning: legacy GPU lock is read-only or unavailable at {legacy}; "
+                  f"using shared lock at {canonical}. Upgrade other hybrid copies.",
+                  file=sys.stderr)
+        if fd is not None:
+            fds.append(fd)
+        yield tuple(fds)
+        # Explicit unlock on normal completion, including when a child inherited the FD.
+        for fd in reversed(fds):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def doctor():
+    def check_slot():
+        with gpu_slot():
+            return str(runtime_dir("hybrid-codex") / "slot.lock")
+
+    failed = False
+    for name, check in (("GPU lock", check_slot), ("Codex", codex_preflight),
+                        ("Strata", status)):
+        try:
+            result = check()
+        except (OSError, RuntimeError, ValueError, KeyError, SystemExit) as error:
+            failed = True
+            print(f"{name}: FAIL: {error}", file=sys.stderr)
+        else:
+            print(f"{name}: OK" + (f" ({result})" if result else ""))
+    if failed:
+        sys.exit(1)
+
+
 def main():
     action, *args = sys.argv[1:] or ["help"]
     if action == "policy" and not args:
         print(PARENT_POLICY)
         return
+    if action == "doctor" and not args:
+        return doctor()
     if action == "status" and not args:
         print(status())
         return
@@ -261,29 +367,23 @@ def main():
     elif action == "probe" and len(args) == 1 and args[0] in EFFORTS:
         pass
     elif not ((action in ("load", "unload") and not args) or (action == "gpu" and args)):
-        sys.exit("Usage: hybrid policy|status|load|unload | hybrid gpu COMMAND ... | hybrid local [--effort LEVEL] PROMPT | hybrid task ID | hybrid probe LEVEL | hybrid reserve-astra ID | hybrid finish-astra SLOT STATUS")
-    folder = Path.home() / ".cache" / "hybrid-codex"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / "slot.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.exit("Another hybrid command holds the GPU slot.")
+        sys.exit("Usage: hybrid policy|doctor|status|load|unload | hybrid gpu COMMAND ... | hybrid local [--effort LEVEL] PROMPT | hybrid task ID | hybrid probe LEVEL | hybrid reserve-astra ID | hybrid finish-astra SLOT STATUS")
+    if opts:
+        codex_preflight()
+    with gpu_slot() as fds:
         ensure("loaded" if opts or action in ("load", "probe") else "unloaded")
         if action == "probe":
             return probe(args[0])
         if opts:
-            code = run_local(opts, lock)
-            # Codex helpers can inherit the descriptor beyond foreground exit.
-            # Preserve inherited protection if the launcher itself dies early.
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            sys.exit(code)
-        if args:
-            sys.exit(subprocess.run(args, pass_fds=(lock.fileno(),)).returncode)
+            code = run_local(opts, fds)
+        else:
+            code = subprocess.run(args, pass_fds=fds).returncode if args else 0
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, KeyError, ValueError) as error:
+    except (OSError, KeyError, RuntimeError, ValueError) as error:
         sys.exit(f"Hybrid command stopped: {error}")
